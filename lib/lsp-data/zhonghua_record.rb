@@ -33,13 +33,21 @@ module LspData
       return if original_record.nil?
 
       new_record = MarcCleanup.duplicate_record(original_record)
+      copy_oclc_no(record: new_record)
       delete_fields(record: new_record, tag_list: %w[001 003 035 019 029 505 856 956])
       replace_title_field(record: new_record, main_title: main_title)
       add_components(record: new_record, components: components)
+      new_record.fields.sort_by!(&:tag)
       new_record
     end
 
     private
+
+    ### Copies the OCLC No from the 001 to the 935 field
+    def copy_oclc_no(record:)
+      record.append(MARC::DataField.new('935', '0', '0', MARC::Subfield.new('a', record['001'].value)))
+      record
+    end
 
     ### Generates URL and TOC fields for the components.  If there is only one component,
     ### replaces the series field rather than creating TOC fields.
@@ -90,7 +98,7 @@ module LspData
 
     ### Replaces the series (490 and 830) fields, or deletes the existing fields if series_title is nil
     def replace_series_fields(record:, series_title:)
-      delete_fields(record: record, tag_list: %w[490,830])
+      delete_fields(record: record, tag_list: %w[490 830])
       return if series_title.nil?
 
       record.append(MARC::DataField.new('490', '1', ' ',
@@ -134,7 +142,7 @@ module LspData
     end
 
     ### Performs a Z39.50 search with the given identifier, filters results
-    ###   Based on crieteria in the given row, returns the first result (if any)
+    ### Based on crieteria in the given row, returns the first result (if any)
     def filtered_match(identifier:, identifier_type:)
       match = OCLCRecordMatch.new(identifier: identifier, identifier_type: identifier_type, conn: conn)
                              .records.find do |record|
@@ -159,18 +167,30 @@ module LspData
 
   ### Indicates if a record lacks enough classification data
   def insufficient_subjects?(record)
-    record['050'].nil? || record.fields('600'..'655').empty?
+    record['050'].nil? && (record.fields('600'..'655').empty? || record['090'].nil?)
   end
+end
+
+# Normalizes a Chinese string by converting to Traditional Chinese, 
+# removing spaces and punctuation, and replacing a few other variant characters
+def normalize_chinese(chinese_string)
+  variants = [%w[説 說], %w[别 別], %w[録 錄], %w[彙 匯], %w[繫 係], %w[歷 曆],
+              %w[臺 檯], %w[藥 葯], %w[教 敎], %w[蘇 囌], %w[顔 顏], %w[關 関]]
+  normalized_string = ChineseConversion.new(chinese_string).converted.gsub(/[\s\p{P}]+/, '')
+  variants.each do |k, v|
+    normalized_string.gsub!(k, v)
+  end
+  normalized_string
 end
 
 ### Indicates if the title in the row matches the title in the record
 def matched_title?(record)
   f880 = record.fields('880').find { |field| field['6'][0..2] == '245' }
+               .subfields.find_all { |sf| %w[a b].include?(sf.code) }.map(&:value).join
   return false unless f880
 
-  f880a_trad = ChineseConversion.new(f880['a']).converted.sub(/[\s\p{P}]+$/, '')
-  # Title from spreadsheet should already be traditional, but this conversion will
-  # still normalize any variant characters used.
-  main_title_trad = ChineseConversion.new(main_title).converted
-  /^#{main_title_trad}/.match?(f880a_trad)
+  f880_norm = normalize_chinese(f880)
+  main_title_norm = normalize_chinese(main_title)
+
+  /^#{main_title_norm}/.match?(f880_norm) || /^#{f880_norm}/.match?(main_title_norm)
 end

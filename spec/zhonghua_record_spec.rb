@@ -32,15 +32,15 @@ RSpec.describe LspData::ZhonghuaRecord do
   end
 
   context 'single row where ISBN is found in WorldCat, but URLs are not' do
-    let('main_title') { '龍文鞭影' }
+    let('main_title') { '南海寄歸内法傳校注' }
     let('series_title') { 'CHINESE_SERIES' }
     let('components') do
       [{
-        url: 'jingdian.ancientbooks.cn/6/book/4855843',
-        alternate_url: 'ZHB011009379'
+        url: 'jingdian.ancientbooks.cn/6/book/5054683',
+        alternate_url: 'ZHB011012278'
       }]
     end
-    let('isbn') { '9787101146899' }
+    let('isbn') { '9787101143614' }
 
     it 'returns a record containing the ISBN, other fields transformed according to row data' do
       new_record = zhonghua_record.transformed_record
@@ -48,8 +48,10 @@ RSpec.describe LspData::ZhonghuaRecord do
       expect(new_record.fields('020').map(&:value)).to include isbn
       expect(new_record['245'].value).to eq main_title
       expect(new_record.fields('880').map { |f| f['6'].to_s[0..2] }).not_to include(%w[245 490 505 830])
+      expect(new_record.fields('490').length).to be 1
       expect(new_record['490'].value).to eq series_title
       expect(new_record['505']).to be nil
+      expect(new_record.fields('830').length).to be 1
       expect(new_record['830'].value).to eq series_title
       expect(new_record['856']).to be nil
       expect(new_record['956'].value).to eq "https://#{components[0][:url]}"
