@@ -233,12 +233,60 @@ def tag_for_field_report(field_value:, tag:)
   end
 end
 
+def calculate_effect(actions)
+  effect = actions['Add'].size <=> actions['Remove'].size
+  case effect
+  when -1
+    'loss'
+  when 0
+    'neutral'
+  else
+    'gain'
+  end
+end
+
+### Record selection methods
+def cat_year(record)
+  year_value = record['008'].value[0..1].to_i
+  case year_value
+  when 0..26
+    2000 + year_value
+  else
+    1900 + year_value
+  end
+end
+
+def rare?(record)
+  record.fields('852').any? { |field| field['8'] =~ /^22[0-9]+6421$/ && field['b'] == 'rare' }
+end
+
+def eligible_record?(record)
+  record['008'] &&
+    record.fields('852').any? { |field| field['8'] =~ /^22[0-9]+6421$/ } &&
+    cat_year(record) < 1971 &&
+    rare?(record) == false
+end
+
 input_dir = ENV.fetch('DATA_INPUT_DIR', nil)
 output_dir = ENV.fetch('DATA_OUTPUT_DIR', nil)
-
+file_date = Time.now.strftime('%Y%m%d-%H%M%S')
 ### Create a concordance of every crossref OCLC number to the definitive OCLC number
 ### Iterate through a full prod dump of Alma and perform the required field operations;
 ### Write out the records for ingesting later to evaluate the changes
+
+### Since there are relatively few eligible records for the current round of updates,
+###   it's worth finding the eligible records first
+candidate_file = "worldshare_update_candidates_#{file_date}.marcxml"
+MARC::XMLWriter.new("#{output_dir}/#{candidate_file}") do |writer|
+  Dir.glob("#{input_dir}/new_fulldump/fulldump*.xml*").each do |file|
+    MARC::XMLReader.new(file, parser: 'magic', ignore_namespace: true).each do |record|
+      next unless eligible_record?(record)
+
+      all_oclcs = Set.new(oclcs(record: record) + all_xref(record))
+      writer.write(record) unless all_oclcs.empty?
+    end
+  end
+end
 
 ('0'..'9').each do |num|
   xref_to_oclc_num = {}
@@ -246,24 +294,22 @@ output_dir = ENV.fetch('DATA_OUTPUT_DIR', nil)
   process_oclc_records(num: num, xref_to_oclc_num: xref_to_oclc_num, oclc_fields: oclc_fields, input_dir: input_dir)
   all_xref_nums = Set.new(xref_to_oclc_num.keys)
   all_oclc_nums = Set.new(oclc_fields.keys)
-  MARC::XMLWriter.new("#{output_dir}/changed_prod_records_batch#{num}.marcxml") do |writer|
-    File.open("#{output_dir}/worldshare_differences_#{num}.tsv", 'w') do |output|
+  MARC::XMLWriter.new("#{output_dir}/changed_prod_records_batch#{num}_#{file_date}.marcxml") do |writer|
+    File.open("#{output_dir}/worldshare_differences_#{num}_#{file_date}.tsv", 'w') do |output|
       output.puts("MMS ID\tAction\tField\tValue")
-      Dir.glob("#{input_dir}/new_fulldump/fulldump*.xml*").each do |file|
-        MARC::XMLReader.new(file, parser: 'magic', ignore_namespace: true).each do |record|
-          all_oclcs = Set.new(oclcs(record: record) + all_xref(record))
-          oclc_match = all_oclcs.intersection(all_oclc_nums).first
-          xref_match = all_oclcs.intersection(all_xref_nums).first
-          next unless (oclc_match || xref_match) && record.fields('035').none? { |field| field['a'] =~ /^\(CKB\)/ }
+      MARC::XMLReader.new("#{output_dir}/#{candidate_file}", parser: 'magic', ignore_namespace: true).each do |record|
+        all_oclcs = Set.new(oclcs(record: record) + all_xref(record))
+        oclc_match = all_oclcs.intersection(all_oclc_nums).first
+        xref_match = all_oclcs.intersection(all_xref_nums).first
+        next unless (oclc_match || xref_match) && record.fields('035').none? { |field| field['a'] =~ /^\(CKB\)/ }
 
-          mms_id = record['001'].value
-          oclc_num = oclc_match || xref_to_oclc_num[xref_match]
-          pre = fields_from_alma(duplicate_record(record))
-          record = update_alma_record(record: record, new_fields: oclc_fields[oclc_num], oclc_num: oclc_num)
-          writer.write(record)
-          post = fields_from_alma(record)
-          output_all_changes(output: output, pre: pre, post: post, mms_id: mms_id)
-        end
+        mms_id = record['001'].value
+        oclc_num = oclc_match || xref_to_oclc_num[xref_match]
+        pre = fields_from_alma(duplicate_record(record))
+        record = update_alma_record(record: record, new_fields: oclc_fields[oclc_num], oclc_num: oclc_num)
+        writer.write(record)
+        post = fields_from_alma(record)
+        output_all_changes(output: output, pre: pre, post: post, mms_id: mms_id)
       end
     end
   end
@@ -275,9 +321,9 @@ report_headers = ['MMS ID', 'Action', 'Field', 'Value']
 ### Show all changes other than series, subjects, leader, or 008
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/other_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/other_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
@@ -293,7 +339,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/other_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/other_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -307,9 +353,9 @@ csv.close
 ### Show all leader changes
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/leader_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/leader_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
@@ -325,7 +371,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/leader_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/leader_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -339,9 +385,9 @@ csv.close
 ### Show all 008 changes
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/008_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/008_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
@@ -357,7 +403,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/008_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/008_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -371,9 +417,9 @@ csv.close
 ### Show all series changes
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/series_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/series_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
@@ -389,7 +435,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/series_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/series_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -401,33 +447,35 @@ end
 csv.close
 
 ### Subject-heading focused report; only show LCSH changes
+###   Include a column value that shows if the record has a net gain, net loss, or neutral effect
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/lcsh_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
-csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+csv = CSV.open("#{output_dir}/lcsh_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
+lcsh_headers = ['MMS ID', 'Action', 'Field', 'Value', 'Overall Effect']
+csv << lcsh_headers
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
     while (line = input.gets)
       line.chomp!
       parts = line.split("\t")
-      tag = tag_for_field_report(field_value: parts[3], tag: parts[2])
-      next unless tag =~ /[0-9]_lc$/
+      next unless tag_for_field_report(field_value: parts[3], tag: parts[2]) =~ /[0-9]_lc$/
 
-      changes_by_mms_id[parts[0]] ||= []
-      changes_by_mms_id[parts[0]] << parts
+      changes_by_mms_id[parts[0]] ||= { 'Add' => [], 'Remove' => [] }
+      changes_by_mms_id[parts[0]][parts[1]] << parts
     end
-    changes_by_mms_id.each_value do |fields|
+    changes_by_mms_id.each_value do |actions|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/lcsh_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
-        csv << report_headers
+        csv = CSV.open("#{output_dir}/lcsh_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
+        csv << lcsh_headers
         field_count = 0
       end
-      field_count += fields.size
-      fields.each { |field| csv << field }
+      field_count += actions.values.flatten.size
+      effect = calculate_effect(actions)
+      actions.flatten.each { |field| csv << (field + [effect]) }
     end
   end
 end
@@ -436,7 +484,7 @@ csv.close
 ### Subject-heading focused report; only show non-LCSH changes
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/no_lcsh_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/no_lcsh_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
 Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
   File.open(file, 'r') do |input|
@@ -445,8 +493,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
     while (line = input.gets)
       line.chomp!
       parts = line.split("\t")
-      tag = tag_for_field_report(field_value: parts[3], tag: parts[2])
-      next unless tag =~ /non_lc$/
+      next unless tag_for_field_report(field_value: parts[3], tag: parts[2]) =~ /non_lc$/
 
       changes_by_mms_id[parts[0]] ||= []
       changes_by_mms_id[parts[0]] << parts
@@ -455,7 +502,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/no_lcsh_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/no_lcsh_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -469,9 +516,9 @@ csv.close
 ### Changes to 880 fields or non-880 fields with $6
 field_count = 0
 fnum = 1
-csv = CSV.open("#{output_dir}/880_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+csv = CSV.open("#{output_dir}/880_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
 csv << report_headers
-Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
   File.open(file, 'r') do |input|
     input.gets
     changes_by_mms_id = {}
@@ -487,7 +534,7 @@ Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
       if field_count > 800_000
         csv.close
         fnum += 1
-        csv = CSV.open("#{output_dir}/880_worldshare_differences_#{fnum}.csv", 'w', force_quotes: true)
+        csv = CSV.open("#{output_dir}/880_worldshare_differences_#{fnum}_#{file_date}.csv", 'w', force_quotes: true)
         csv << report_headers
         field_count = 0
       end
@@ -499,10 +546,10 @@ end
 csv.close
 
 ### Produce summary of number of added and removed fields per field tag
-File.open("#{output_dir}/worldshare_update_field_summary.tsv", 'w') do |output|
+File.open("#{output_dir}/worldshare_update_field_summary_#{file_date}.tsv", 'w') do |output|
   output.puts("Tag\tNumber Added\tNumber Removed")
   changes_per_tag = {}
-  Dir.glob("#{input_dir}/worldshare_differences_*.tsv").each do |file|
+  Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file|
     File.open(file, 'r') do |input|
       input.gets
       while (line = input.gets)
