@@ -475,7 +475,9 @@ Dir.glob("#{input_dir}/worldshare_differences_*_#{file_date}.tsv").each do |file
       end
       field_count += actions.values.flatten.size
       effect = calculate_effect(actions)
-      actions.flatten.each { |field| csv << (field + [effect]) }
+      actions.each_value do |fields|
+        fields.each { |field| csv << (field + [effect]) }
+      end
     end
   end
 end
